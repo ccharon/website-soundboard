@@ -1,7 +1,8 @@
 name: Build and Deploy
 
-# On every push to main: minify JS and CSS, force-push the site files as a single
-# commit to the dist branch, then tell the web server (webhook) to pull it.
+# On every push to main: minify JS and CSS, run the browser test against the
+# minified site, force-push the site files as a single commit to the dist branch,
+# then tell the web server (webhook) to pull it. A failing test stops the deploy.
 
 on:
   push:
@@ -28,6 +29,16 @@ jobs:
           npx --yes uglify-js@3.19.3 soundboard.js -o soundboard.js -c -m
           npx --yes uglifycss@0.0.29 styles.css > styles.min.css
           mv styles.min.css styles.css
+
+      # tests/e2e.mjs needs Node >= 22 (global WebSocket); the runner image has Chrome.
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Test the minified site
+        run: node tests/e2e.mjs
+        env:
+          CHROMIUM: google-chrome
 
       - name: Push to dist branch
         run: |

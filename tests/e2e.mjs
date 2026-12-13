@@ -121,6 +121,13 @@ try {
     check(unlabelled.length === 0, `every button has an aria-label${unlabelled.length ? ` (missing: ${unlabelled.join(" ")})` : ""}`);
     check(buttons.filter((b) => b.sound).every((b) => b.pressed === "false"), "sound buttons start with aria-pressed=false");
     check(await evaluate("document.querySelectorAll('main, h1').length") === 2, "page has a main landmark and a heading");
+    // Every sound button has a comment with its Pixabay source page right above it.
+    const unsourced = await evaluate(`[...document.querySelectorAll("button[data-sound]")].filter((b) => {
+        let n = b.previousSibling;
+        while (n && n.nodeType === Node.TEXT_NODE && !n.textContent.trim()) n = n.previousSibling;
+        return !(n && n.nodeType === Node.COMMENT_NODE && /https:\\/\\/pixabay\\.com\\//.test(n.textContent));
+    }).map((b) => b.textContent.trim())`);
+    check(unsourced.length === 0, `every sound has a source comment${unsourced.length ? ` (missing: ${unsourced.join(" ")})` : ""}`);
     const names = buttons.map((b) => b.sound).filter(Boolean);
     check(new Set(names).size === names.length, "data-sound values are unique");
     const media = (await readdir(join(root, "media"))).filter((f) => f.endsWith(".mp3")).map((f) => f.slice(0, -4));
