@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Browser test for the soundboard, without dependencies: Node >= 22 and Chromium.
-//   node tests/e2e.mjs            (CHROMIUM=/path/to/chrome to override, CI=1 adds --no-sandbox)
+//   node tests/e2e.mjs            (CHROMIUM=/path/to/chrome to override, CI=1 adds --no-sandbox,
+//                                  SCREENSHOTS=dir saves the layout at several widths)
 // Serves the repository root on a random port, drives headless Chromium through the
 // DevTools protocol and checks markup, media files and playback behaviour.
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { readFile, mkdtemp, rm } from "node:fs/promises";
+import { readFile, readdir, mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join, normalize, resolve } from "node:path";
 
@@ -111,16 +112,18 @@ try {
 
     // Markup: every button has a sound, sounds are unique, all files exist.
     const buttons = await evaluate(`[...document.querySelectorAll(".grid-container button")]
-        .map((b) => ({ text: b.textContent.trim(), sound: b.dataset.sound ?? null }))`);
+        .map((b) => ({ text: b.textContent.trim(), sound: b.dataset.sound ?? null,
+            label: b.getAttribute("aria-label"), pressed: b.getAttribute("aria-pressed") }))`);
     check(buttons.length > 0, `${buttons.length} buttons found`);
     const silent = buttons.filter((b) => !b.sound).map((b) => b.text);
     check(silent.length === 0, `every button has data-sound${silent.length ? ` (missing: ${silent.join(" ")})` : ""}`);
+    const unlabelled = buttons.filter((b) => !b.label?.trim()).map((b) => b.text);
+    check(unlabelled.length === 0, `every button has an aria-label${unlabelled.length ? ` (missing: ${unlabelled.join(" ")})` : ""}`);
+    check(buttons.filter((b) => b.sound).every((b) => b.pressed === "false"), "sound buttons start with aria-pressed=false");
+    check(await evaluate("document.querySelectorAll('main, h1').length") === 2, "page has a main landmark and a heading");
     const names = buttons.map((b) => b.sound).filter(Boolean);
     check(new Set(names).size === names.length, "data-sound values are unique");
-    const media = (await (async () => {
-        const { readdir } = await import("node:fs/promises");
-        return (await readdir(join(root, "media"))).filter((f) => f.endsWith(".mp3")).map((f) => f.slice(0, -4));
-    })());
+    const media = (await readdir(join(root, "media"))).filter((f) => f.endsWith(".mp3")).map((f) => f.slice(0, -4));
     const missing = names.filter((n) => !media.includes(n));
     check(missing.length === 0, `every data-sound has a media file${missing.length ? ` (missing: ${missing.join(", ")})` : ""}`);
     const unused = media.filter((m) => !names.includes(m));
@@ -141,23 +144,31 @@ try {
     const click = (n) => evaluate(`document.querySelector('[data-sound="${n}"]').click()`);
     const playingName = () => evaluate("current ? current.button.dataset.sound : null");
     const isPaused = (n) => evaluate(`sounds.get("${n}").paused`);
+    const pressedExpr = (n) => `document.querySelector('[data-sound="${n}"]').getAttribute("aria-pressed")`;
+    const pressed = (n) => evaluate(pressedExpr(n));
+    // aria-pressed follows media events, which are queued tasks: wait for the value.
+    const becomes = (n, v) => waitFor(`${pressedExpr(n)} === "${v}"`);
 
     await click(a);
     check(await waitFor(`!sounds.get("${a}").paused`), `click ${a}: plays`);
     check(await playingName() === a, `click ${a}: is the current sound`);
+    check(await becomes(a, "true"), `click ${a}: aria-pressed=true`);
     await click(b);
     check(await waitFor(`!sounds.get("${b}").paused`), `click ${b}: plays`);
     check(await isPaused(a), `click ${b}: ${a} stopped`);
     check(await evaluate(`sounds.get("${a}").currentTime`) === 0, `click ${b}: ${a} rewound`);
+    check(await becomes(a, "false") && await becomes(b, "true"), `click ${b}: aria-pressed moved from ${a} to ${b}`);
     await click(b);
     check(await isPaused(b), `click ${b} again: stopped`);
     check(await playingName() === null, `click ${b} again: nothing current`);
+    check(await becomes(b, "false"), `click ${b} again: aria-pressed=false`);
     await click(b);
     check(await waitFor(`!sounds.get("${b}").paused`), `click ${b} a third time: plays again`);
     // Chromium reports duration Infinity for these MP3s until the file is fully loaded.
     if (check(await waitFor(`isFinite(sounds.get("${b}").duration)`), `${b}: duration known`)) {
         await evaluate(`(() => { const s = sounds.get("${b}"); s.currentTime = s.duration - 0.05; })()`);
         check(await waitFor("current === null"), `${b} ended: nothing current`);
+        check(await becomes(b, "false"), `${b} ended: aria-pressed=false`);
     }
     await click(b);
     check(await waitFor(`!sounds.get("${b}").paused`), `click ${b} after end: plays`);
@@ -173,12 +184,15 @@ try {
     check(running.length === 1 && running[0] === last,
         `rapid clicks: only the last one (${last}) plays (${running.join(", ") || "none"})`);
     check(await playingName() === last, `rapid clicks: ${last} is the current sound`);
+    const pressedNow = await evaluate(`[...document.querySelectorAll('[aria-pressed="true"]')].map((b) => b.dataset.sound)`);
+    check(pressedNow.length === 1 && pressedNow[0] === last, `rapid clicks: only ${last} has aria-pressed=true (${pressedNow.join(", ")})`);
     await click(last);
 
     // A sound paused from outside (lock screen, headset) plays again on the first click.
     await click(a);
     await waitFor(`sounds.get("${a}").currentTime > 0.2`);
     await evaluate(`sounds.get("${a}").pause()`);
+    check(await becomes(a, "false"), `${a} paused externally: aria-pressed=false`);
     await click(a);
     check(await waitFor(`!sounds.get("${a}").paused`), `${a} paused externally: one click plays it again`);
     await click(a);
@@ -191,10 +205,55 @@ try {
     await click(c);
     check(await waitFor(`!sounds.has("${c}")`), `${c} with 404: failed sound is dropped`);
     check(errors.some((e) => e.includes("Cannot play")), `${c} with 404: warning logged`);
+    check(await becomes(c, "false"), `${c} with 404: aria-pressed=false`);
     errors.length = 0;
     await click(c);
     check(await waitFor(`sounds.has("${c}") && !sounds.get("${c}").paused`), `${c} after 404: next click plays`);
-    await click(c);
+    // An error event on its own (WebKit fires it after the play() rejection, a stream can
+    // also fail mid-playback) must reset the state as well.
+    await evaluate(`(() => { const el = sounds.get("${c}"); el.dispatchEvent(new Event("error")); el.pause(); })()`);
+    check(await pressed(c) === "false" && await playingName() === null && !(await evaluate(`sounds.has("${c}")`)),
+        `${c} error event while playing: aria-pressed=false, nothing current, element dropped`);
+
+    // Layout: no horizontal scrolling, buttons big enough to tap, at phone to desktop widths.
+    for (const [width, height] of [[320, 640], [360, 780], [768, 1024], [1280, 800], [1920, 1080], [3840, 2160]]) {
+        await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 800 });
+        await sleep(100);
+        const m = await evaluate(`(() => {
+            const r = [...document.querySelectorAll(".emoji-button")].map((b) => b.getBoundingClientRect());
+            const rows = new Set(r.map((x) => Math.round(x.top))).size;
+            return { scroll: document.documentElement.scrollWidth, inner: document.documentElement.clientWidth,
+                size: Math.round(r[0].width), cols: Math.round(r.length / rows),
+                overlap: r.some((a, i) => r.some((b, j) => i < j && a.left < b.right && b.left < a.right
+                    && a.top < b.bottom && b.top < a.bottom)) };
+        })()`);
+        check(m.scroll <= m.inner && !m.overlap && m.size >= 48,
+            `${width}px wide: ${m.cols} columns of ${m.size}px, no horizontal scroll, no overlap`);
+        if (process.env.SCREENSHOTS) {
+            await mkdir(process.env.SCREENSHOTS, { recursive: true });
+            const { data } = await send("Page.captureScreenshot", { format: "png" });
+            await writeFile(join(process.env.SCREENSHOTS, `${width}.png`), Buffer.from(data, "base64"));
+        }
+    }
+
+    // Keyboard focus shows a dashed ring; in high contrast mode playing shows a border.
+    await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    await evaluate("document.activeElement.blur()");
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    const focus = await evaluate(`(() => { const b = document.activeElement;
+        return { visible: b.matches(":focus-visible"), style: getComputedStyle(b).outlineStyle }; })()`);
+    check(focus.visible && focus.style === "dashed", `Tab: first button has a dashed focus ring (${focus.style})`);
+    await send("Emulation.setEmulatedMedia", { features: [{ name: "forced-colors", value: "active" },
+        { name: "prefers-reduced-motion", value: "reduce" }] });
+    const forced = await evaluate(`(() => { const b = document.querySelector("[data-sound]");
+        const off = getComputedStyle(b).borderTopStyle;
+        b.setAttribute("aria-pressed", "true");
+        const on = getComputedStyle(b).borderTopStyle;
+        b.setAttribute("aria-pressed", "false");
+        return off + " -> " + on; })()`);
+    check(forced === "none -> solid", `forced colors: playing button gets a solid border (${forced})`);
+    await send("Emulation.setEmulatedMedia", { features: [] });
 
     check(errors.length === 0, `no console errors${errors.length ? `: ${errors.join(" | ")}` : ""}`);
     ws.close();

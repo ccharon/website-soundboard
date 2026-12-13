@@ -1,31 +1,88 @@
-/* Apply styles for the grid container */
+/* Soundboard: a grid of round emoji buttons that fills any screen width.
+   --size is the button size: at least 72px (phones), at most 160px (desktop). */
+:root {
+    color-scheme: light dark;
+    --size: clamp(72px, 20vw, 160px);
+    --gap: clamp(8px, 2.5vw, 30px);
+}
+
+body {
+    margin: 0;
+    padding: var(--gap);
+}
+
+/* Hidden on screen, still read by screen readers. */
+.visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+
 .grid-container {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-    /* Creates a responsive grid with a minimum column width of 100px */
-    gap: 30px;
-    /* Adjust the gap between buttons as needed */
+    grid-template-columns: repeat(auto-fill, minmax(var(--size), 1fr));
+    gap: var(--gap);
+    justify-items: center;
 }
 
-/* Apply styles for the button */
 .emoji-button {
-    cursor: pointer;
-    border: none;
-    outline: none;
+    width: var(--size);
+    height: var(--size);
     padding: 0;
-    background: transparent;
-    font-size: 120px;
-    /* Make font-size three times larger */
-    width: 180px;
-    /* Set the width to three times larger */
-    height: 180px;
-    /* Set the height to three times larger */
+    border: none;
     border-radius: 50%;
-    /* Make it round */
+    background: transparent;
+    font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif;
+    font-size: calc(var(--size) * 0.66);
+    line-height: 1;
+    cursor: pointer;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none; /* no long-press menu on iOS */
+    touch-action: manipulation; /* no double-tap zoom delay on phones */
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 0.1s;
 }
 
-/* Apply styles for the pressed effect */
+/* Keyboard focus: a dashed ring, so it differs from the playing state below. */
+.emoji-button:focus-visible {
+    outline: 4px dashed CanvasText;
+    outline-offset: 4px;
+}
+
+/* Playing: a solid ring and a soft background. */
+.emoji-button[aria-pressed="true"] {
+    background: rgba(128, 128, 128, 0.2); /* for browsers without color-mix() */
+    background: color-mix(in srgb, CanvasText 12%, transparent);
+    box-shadow: 0 0 0 4px CanvasText;
+    animation: pulse 1s ease-in-out infinite alternate;
+}
+
 .emoji-button:active {
     transform: scale(0.9);
-    /* You can adjust the scaling factor as needed */
+}
+
+/* Animates "scale", not "transform", so the :active press still shows while playing. */
+@keyframes pulse {
+    to { scale: 1.06; }
+}
+
+/* High contrast mode drops box-shadow and backgrounds: mark playing with a solid border. */
+@media (forced-colors: active) {
+    .emoji-button[aria-pressed="true"] {
+        border: 4px solid ButtonText;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .emoji-button {
+        transition: none;
+        animation: none !important;
+    }
+    .emoji-button:active {
+        transform: none;
+    }
 }
