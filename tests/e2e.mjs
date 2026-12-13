@@ -35,27 +35,61 @@ const profile = await mkdtemp(join(tmpdir(), "soundboard-e2e-"));
 const args = ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`,
     "--autoplay-policy=no-user-gesture-required", "--mute-audio", "--no-first-run", "about:blank"];
 if (process.env.CI) args.unshift("--no-sandbox");
-const chrome = spawn(process.env.CHROMIUM ?? "chromium", args, { stdio: ["ignore", "ignore", "pipe"] });
+// detached: own process group, so cleanup can also stop Chrome's helper processes.
+const chrome = spawn(process.env.CHROMIUM ?? "chromium", args, { stdio: ["ignore", "ignore", "pipe"], detached: true });
+let browserWsUrl = null; // DevTools endpoint of the browser, for a clean shutdown
 
 let failures = 0;
 setTimeout(() => {
     console.error("FAIL timeout: test did not finish within 90 s");
     cleanup().finally(() => process.exit(1));
 }, 90000).unref();
+// Ctrl-C does not reach Chrome in its own process group: stop it here.
+process.once("SIGINT", () => cleanup().finally(() => process.exit(130)));
 function check(ok, what) {
     console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
     if (!ok) failures++;
     return ok;
 }
 
-async function cleanup() {
-    if (chrome.exitCode === null && chrome.signalCode === null) {
-        const exited = new Promise((ok) => chrome.once("exit", ok));
-        chrome.kill();
-        await exited;
+const sleepMs = (ms) => new Promise((ok) => setTimeout(ok, ms));
+
+// Shuts Chrome down and removes its profile, in at most about 20 s. Never fails the
+// test: by the time it runs, all checks have been reported. (With the google-chrome
+// wrapper, helper processes may still write to the profile after the main process
+// has exited.)
+let cleaning = null;
+function cleanup() {
+    cleaning ??= shutdown();
+    return cleaning;
+}
+
+async function shutdown() {
+    const running = () => chrome.exitCode === null && chrome.signalCode === null;
+    const exited = new Promise((ok) => (running() ? chrome.once("exit", ok) : ok()));
+    if (running() && browserWsUrl) {
+        // Browser.close lets Chrome end all its processes itself.
+        try {
+            const ws = new WebSocket(browserWsUrl);
+            await Promise.race([
+                new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = fail; ws.onclose = fail; }),
+                sleepMs(2000).then(() => { throw new Error("no answer"); }),
+            ]);
+            ws.send(JSON.stringify({ id: 1, method: "Browser.close" }));
+        } catch { /* fall through to the signals below */ }
+        await Promise.race([exited, sleepMs(5000)]);
+    }
+    for (const signal of ["SIGTERM", "SIGKILL"]) {
+        try { process.kill(-chrome.pid, signal); } catch { /* group already gone */ }
+        if (signal === "SIGTERM") await Promise.race([exited, sleepMs(3000)]);
     }
     server.close();
-    await rm(profile, { recursive: true, force: true });
+    // rm starts over on every retry and only ends once nothing writes any more,
+    // so it gets a time limit of its own; a leftover profile in /tmp is harmless.
+    const removed = rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+        .then(() => null, (err) => err.message);
+    const problem = await Promise.race([removed, sleepMs(10000).then(() => "still in use after 10 s")]);
+    if (problem) console.warn(`warning: could not remove ${profile}: ${problem}`);
 }
 
 try {
@@ -65,9 +99,10 @@ try {
         chrome.stderr.on("data", (d) => {
             log += d;
             const m = log.match(/DevTools listening on (ws:\/\/\S+)/);
-            if (m) { clearTimeout(timer); ok(m[1]); }
+            if (m) { clearTimeout(timer); browserWsUrl = m[1]; ok(m[1]); }
         });
         chrome.on("exit", () => fail(new Error(`chrome exited:\n${log}`)));
+        chrome.on("error", (err) => fail(new Error(`cannot start ${process.env.CHROMIUM ?? "chromium"}: ${err.message}`)));
     });
     const targets = await (await fetch(wsUrl.replace("ws://", "http://").replace(/\/devtools\/.*/, "/json"))).json();
     const page = targets.find((t) => t.type === "page");
@@ -84,7 +119,15 @@ try {
         if (msg.method === "Runtime.consoleAPICalled" && ["error", "warning"].includes(msg.params.type))
             errors.push(msg.params.args.map((a) => a.value ?? a.description).join(" "));
     });
+    // A closed connection (Chrome crashed) fails every pending and later call.
+    let closed = null;
+    ws.addEventListener("close", () => {
+        closed = new Error("DevTools connection closed");
+        for (const reply of pending.values()) reply({ error: { message: closed.message } });
+        pending.clear();
+    });
     const send = (method, params = {}) => new Promise((ok, fail) => {
+        if (closed) { fail(closed); return; }
         const n = ++id;
         pending.set(n, (msg) => (msg.error ? fail(new Error(`${method}: ${msg.error.message}`)) : ok(msg.result)));
         ws.send(JSON.stringify({ id: n, method, params }));
@@ -94,7 +137,7 @@ try {
         if (r.exceptionDetails) throw new Error(`${expression}: ${r.exceptionDetails.exception?.description}`);
         return r.result.value;
     };
-    const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+    const sleep = sleepMs;
     // Polls an expression until it is truthy; returns its last value.
     const waitFor = async (expression, ms = 5000) => {
         const end = Date.now() + ms;
