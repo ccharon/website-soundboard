@@ -35,8 +35,7 @@ const profile = await mkdtemp(join(tmpdir(), "soundboard-e2e-"));
 const args = ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`,
     "--autoplay-policy=no-user-gesture-required", "--mute-audio", "--no-first-run", "about:blank"];
 if (process.env.CI) args.unshift("--no-sandbox");
-// detached: own process group, so cleanup can also stop Chrome's helper processes.
-const chrome = spawn(process.env.CHROMIUM ?? "chromium", args, { stdio: ["ignore", "ignore", "pipe"], detached: true });
+const chrome = spawn(process.env.CHROMIUM ?? "chromium", args, { stdio: ["ignore", "ignore", "pipe"] });
 let browserWsUrl = null; // DevTools endpoint of the browser, for a clean shutdown
 
 let failures = 0;
@@ -44,7 +43,7 @@ setTimeout(() => {
     console.error("FAIL timeout: test did not finish within 90 s");
     cleanup().finally(() => process.exit(1));
 }, 90000).unref();
-// Ctrl-C does not reach Chrome in its own process group: stop it here.
+// Ctrl-C: shut Chrome down and remove the profile before leaving.
 process.once("SIGINT", () => cleanup().finally(() => process.exit(130)));
 function check(ok, what) {
     console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
@@ -54,7 +53,7 @@ function check(ok, what) {
 
 const sleepMs = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
-// Shuts Chrome down and removes its profile, in at most about 20 s. Never fails the
+// Shuts Chrome down and removes its profile, in at most about 25 s. Never fails the
 // test: by the time it runs, all checks have been reported. (With the google-chrome
 // wrapper, helper processes may still write to the profile after the main process
 // has exited.)
@@ -80,8 +79,9 @@ async function shutdown() {
         await Promise.race([exited, sleepMs(5000)]);
     }
     for (const signal of ["SIGTERM", "SIGKILL"]) {
-        try { process.kill(-chrome.pid, signal); } catch { /* group already gone */ }
-        if (signal === "SIGTERM") await Promise.race([exited, sleepMs(3000)]);
+        if (!running()) break;
+        chrome.kill(signal);
+        await Promise.race([exited, sleepMs(3000)]);
     }
     server.close();
     // rm starts over on every retry and only ends once nothing writes any more,
@@ -94,8 +94,9 @@ async function shutdown() {
 
 try {
     const wsUrl = await new Promise((ok, fail) => {
-        const timer = setTimeout(() => fail(new Error("timeout: chrome start (CI=1 for --no-sandbox?)")), 15000);
         let log = "";
+        const timer = setTimeout(() => fail(new Error(
+            `timeout: chrome start (CI=1 for --no-sandbox?), its output so far:\n${log || "(none)"}`)), 30000);
         chrome.stderr.on("data", (d) => {
             log += d;
             const m = log.match(/DevTools listening on (ws:\/\/\S+)/);
