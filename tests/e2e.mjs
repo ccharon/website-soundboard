@@ -1,0 +1,208 @@
+#!/usr/bin/env node
+// Browser test for the soundboard, without dependencies: Node >= 22 and Chromium.
+//   node tests/e2e.mjs            (CHROMIUM=/path/to/chrome to override, CI=1 adds --no-sandbox)
+// Serves the repository root on a random port, drives headless Chromium through the
+// DevTools protocol and checks markup, media files and playback behaviour.
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { readFile, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { extname, join, normalize, resolve } from "node:path";
+
+const root = resolve(import.meta.dirname, "..");
+const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css",
+    ".mp3": "audio/mpeg", ".jpg": "image/jpeg" };
+
+const failOnce = new Set(); // request paths answered once with 404, to test retries
+
+const server = createServer(async (req, res) => {
+    const path = normalize(decodeURIComponent(new URL(req.url, "http://x").pathname));
+    if (failOnce.delete(path)) { res.writeHead(404).end(); return; }
+    const file = join(root, path === "/" ? "index.html" : path);
+    if (!file.startsWith(root)) { res.writeHead(403).end(); return; }
+    try {
+        const body = await readFile(file);
+        res.writeHead(200, { "Content-Type": types[extname(file)] ?? "application/octet-stream" }).end(body);
+    } catch {
+        res.writeHead(404).end();
+    }
+});
+await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+const base = `http://127.0.0.1:${server.address().port}/`;
+
+const profile = await mkdtemp(join(tmpdir(), "soundboard-e2e-"));
+const args = ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`,
+    "--autoplay-policy=no-user-gesture-required", "--mute-audio", "--no-first-run", "about:blank"];
+if (process.env.CI) args.unshift("--no-sandbox");
+const chrome = spawn(process.env.CHROMIUM ?? "chromium", args, { stdio: ["ignore", "ignore", "pipe"] });
+
+let failures = 0;
+setTimeout(() => {
+    console.error("FAIL timeout: test did not finish within 90 s");
+    cleanup().finally(() => process.exit(1));
+}, 90000).unref();
+function check(ok, what) {
+    console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
+    if (!ok) failures++;
+    return ok;
+}
+
+async function cleanup() {
+    if (chrome.exitCode === null && chrome.signalCode === null) {
+        const exited = new Promise((ok) => chrome.once("exit", ok));
+        chrome.kill();
+        await exited;
+    }
+    server.close();
+    await rm(profile, { recursive: true, force: true });
+}
+
+try {
+    const wsUrl = await new Promise((ok, fail) => {
+        const timer = setTimeout(() => fail(new Error("timeout: chrome start (CI=1 for --no-sandbox?)")), 15000);
+        let log = "";
+        chrome.stderr.on("data", (d) => {
+            log += d;
+            const m = log.match(/DevTools listening on (ws:\/\/\S+)/);
+            if (m) { clearTimeout(timer); ok(m[1]); }
+        });
+        chrome.on("exit", () => fail(new Error(`chrome exited:\n${log}`)));
+    });
+    const targets = await (await fetch(wsUrl.replace("ws://", "http://").replace(/\/devtools\/.*/, "/json"))).json();
+    const page = targets.find((t) => t.type === "page");
+    const ws = new WebSocket(page.webSocketDebuggerUrl);
+    await new Promise((ok) => ws.addEventListener("open", ok, { once: true }));
+
+    let id = 0;
+    const pending = new Map();
+    const errors = [];
+    ws.addEventListener("message", ({ data }) => {
+        const msg = JSON.parse(data);
+        if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+        if (msg.method === "Runtime.exceptionThrown") errors.push(msg.params.exceptionDetails.text);
+        if (msg.method === "Runtime.consoleAPICalled" && ["error", "warning"].includes(msg.params.type))
+            errors.push(msg.params.args.map((a) => a.value ?? a.description).join(" "));
+    });
+    const send = (method, params = {}) => new Promise((ok, fail) => {
+        const n = ++id;
+        pending.set(n, (msg) => (msg.error ? fail(new Error(`${method}: ${msg.error.message}`)) : ok(msg.result)));
+        ws.send(JSON.stringify({ id: n, method, params }));
+    });
+    const evaluate = async (expression) => {
+        const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+        if (r.exceptionDetails) throw new Error(`${expression}: ${r.exceptionDetails.exception?.description}`);
+        return r.result.value;
+    };
+    const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+    // Polls an expression until it is truthy; returns its last value.
+    const waitFor = async (expression, ms = 5000) => {
+        const end = Date.now() + ms;
+        let v;
+        while (!(v = await evaluate(expression)) && Date.now() < end) await sleep(50);
+        return v;
+    };
+
+    await send("Runtime.enable");
+    await send("Page.enable");
+    await send("Network.enable");
+    await send("Network.setCacheDisabled", { cacheDisabled: true });
+    await send("Page.navigate", { url: base });
+    await waitFor("document.readyState === 'complete'");
+
+    // Markup: every button has a sound, sounds are unique, all files exist.
+    const buttons = await evaluate(`[...document.querySelectorAll(".grid-container button")]
+        .map((b) => ({ text: b.textContent.trim(), sound: b.dataset.sound ?? null }))`);
+    check(buttons.length > 0, `${buttons.length} buttons found`);
+    const silent = buttons.filter((b) => !b.sound).map((b) => b.text);
+    check(silent.length === 0, `every button has data-sound${silent.length ? ` (missing: ${silent.join(" ")})` : ""}`);
+    const names = buttons.map((b) => b.sound).filter(Boolean);
+    check(new Set(names).size === names.length, "data-sound values are unique");
+    const media = (await (async () => {
+        const { readdir } = await import("node:fs/promises");
+        return (await readdir(join(root, "media"))).filter((f) => f.endsWith(".mp3")).map((f) => f.slice(0, -4));
+    })());
+    const missing = names.filter((n) => !media.includes(n));
+    check(missing.length === 0, `every data-sound has a media file${missing.length ? ` (missing: ${missing.join(", ")})` : ""}`);
+    const unused = media.filter((m) => !names.includes(m));
+    check(unused.length === 0, `every media file is used${unused.length ? ` (unused: ${unused.join(", ")})` : ""}`);
+
+    // Every file decodes in the browser.
+    const broken = await evaluate(`Promise.all(${JSON.stringify(names)}.map((n) => new Promise((ok) => {
+        const a = new Audio("media/" + n + ".mp3");
+        a.onloadedmetadata = () => ok(null);
+        a.onerror = () => ok(n);
+        setTimeout(() => ok(n + " (timeout)"), 10000);
+    }))).then((r) => r.filter(Boolean))`);
+    check(broken.length === 0, `all sounds load${broken.length ? ` (broken: ${broken.join(", ")})` : ""}`);
+
+    // Playback: one sound at a time, toggling, ended resets the state.
+    const playable = buttons.filter((b) => b.sound);
+    const [a, b] = playable.map((x) => x.sound);
+    const click = (n) => evaluate(`document.querySelector('[data-sound="${n}"]').click()`);
+    const playingName = () => evaluate("current ? current.button.dataset.sound : null");
+    const isPaused = (n) => evaluate(`sounds.get("${n}").paused`);
+
+    await click(a);
+    check(await waitFor(`!sounds.get("${a}").paused`), `click ${a}: plays`);
+    check(await playingName() === a, `click ${a}: is the current sound`);
+    await click(b);
+    check(await waitFor(`!sounds.get("${b}").paused`), `click ${b}: plays`);
+    check(await isPaused(a), `click ${b}: ${a} stopped`);
+    check(await evaluate(`sounds.get("${a}").currentTime`) === 0, `click ${b}: ${a} rewound`);
+    await click(b);
+    check(await isPaused(b), `click ${b} again: stopped`);
+    check(await playingName() === null, `click ${b} again: nothing current`);
+    await click(b);
+    check(await waitFor(`!sounds.get("${b}").paused`), `click ${b} a third time: plays again`);
+    // Chromium reports duration Infinity for these MP3s until the file is fully loaded.
+    if (check(await waitFor(`isFinite(sounds.get("${b}").duration)`), `${b}: duration known`)) {
+        await evaluate(`(() => { const s = sounds.get("${b}"); s.currentTime = s.duration - 0.05; })()`);
+        check(await waitFor("current === null"), `${b} ended: nothing current`);
+    }
+    await click(b);
+    check(await waitFor(`!sounds.get("${b}").paused`), `click ${b} after end: plays`);
+    check(await evaluate(`sounds.get("${b}").currentTime`) < 1, `click ${b} after end: from the start`);
+    await click(b);
+
+    // Fast clicks must not leave two sounds playing.
+    await evaluate(`(() => { for (const n of ${JSON.stringify(names.slice(0, 6))})
+        document.querySelector('[data-sound="' + n + '"]').click(); })()`);
+    await sleep(500);
+    const running = await evaluate("[...sounds.entries()].filter(([, s]) => !s.paused).map(([n]) => n)");
+    const last = names[Math.min(names.length, 6) - 1];
+    check(running.length === 1 && running[0] === last,
+        `rapid clicks: only the last one (${last}) plays (${running.join(", ") || "none"})`);
+    check(await playingName() === last, `rapid clicks: ${last} is the current sound`);
+    await click(last);
+
+    // A sound paused from outside (lock screen, headset) plays again on the first click.
+    await click(a);
+    await waitFor(`sounds.get("${a}").currentTime > 0.2`);
+    await evaluate(`sounds.get("${a}").pause()`);
+    await click(a);
+    check(await waitFor(`!sounds.get("${a}").paused`), `${a} paused externally: one click plays it again`);
+    await click(a);
+
+    // A failed load does not leave the button dead: the next click retries.
+    const c = names[names.length - 1];
+    failOnce.add(`/media/${c}.mp3`);
+    await evaluate("sounds.clear()");
+    errors.length = 0;
+    await click(c);
+    check(await waitFor(`!sounds.has("${c}")`), `${c} with 404: failed sound is dropped`);
+    check(errors.some((e) => e.includes("Cannot play")), `${c} with 404: warning logged`);
+    errors.length = 0;
+    await click(c);
+    check(await waitFor(`sounds.has("${c}") && !sounds.get("${c}").paused`), `${c} after 404: next click plays`);
+    await click(c);
+
+    check(errors.length === 0, `no console errors${errors.length ? `: ${errors.join(" | ")}` : ""}`);
+    ws.close();
+} catch (err) {
+    console.error(err);
+    failures++;
+} finally {
+    await cleanup();
+}
+console.log(failures ? `${failures} check(s) failed` : "all checks passed");
+process.exit(failures ? 1 : 0);

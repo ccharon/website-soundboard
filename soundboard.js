@@ -1,80 +1,51 @@
-// Keep track of the currently playing audio
-let currentAudio = null;
+// Soundboard: every button with a data-sound attribute plays media/<data-sound>.mp3.
+// Only one sound plays at a time. Clicking the button that is playing stops it,
+// clicking another one stops the current sound and starts the new one.
 
-// Function to play audio based on the provided audio element ID
-// Function to toggle audio playback based on the provided audio element ID
-function playAudio(audioId) {
-    const audioElement = document.getElementById(audioId);
+const sounds = new Map(); // data-sound -> HTMLAudioElement, created on first use
+let current = null;       // { button, audio } of the sound that is playing
 
-    if (audioElement.paused) {
-        audioElement.currentTime = 0; // Reset audio to the beginning
-        audioElement.play();
-    } else {
-        audioElement.pause();
+function getAudio(name) {
+    let audio = sounds.get(name);
+    if (!audio) {
+        audio = new Audio(`media/${name}.mp3`);
+        sounds.set(name, audio);
     }
+    return audio;
 }
 
-document.getElementById("boeses-lachen-btn").addEventListener("click", function() {
-    playAudio("boeses-lachen");
-});
+function stopCurrent() {
+    if (!current) return;
+    current.audio.pause();
+    current.audio.currentTime = 0;
+    current = null;
+}
 
+function toggle(button) {
+    // A sound paused from outside (lock screen, headset, phone call) counts as
+    // stopped, so the next click on its button plays it again.
+    const wasPlaying = current && current.button === button && !current.audio.paused;
+    stopCurrent();
+    if (wasPlaying) return;
 
-document.getElementById("party-time-btn").addEventListener("click", function() {
-    playAudio("party-time");
-});
+    const audio = getAudio(button.dataset.sound);
+    const playing = { button, audio };
+    current = playing;
+    audio.onended = () => {
+        if (current === playing) current = null;
+    };
+    audio.play().catch((err) => {
+        if (current === playing) current = null;
+        // AbortError only means that a new click stopped the sound early.
+        if (err.name === "AbortError") return;
+        // Loading or decoding failed (offline, missing file). A failed element stays
+        // failed, so drop it and let the next click start with a fresh one.
+        if (sounds.get(button.dataset.sound) === audio) sounds.delete(button.dataset.sound);
+        console.warn(`Cannot play ${audio.src}:`, err);
+    });
+}
 
-document.getElementById("hallelujah-btn").addEventListener("click", function() {
-    playAudio("hallelujah");
-});
-
-document.getElementById("lachen-btn").addEventListener("click", function() {
-    playAudio("lachen");
-});
-
-document.getElementById("applaus-btn").addEventListener("click", function() {
-    playAudio("applaus");
-});
-
-document.getElementById("auto-hupe-btn").addEventListener("click", function() {
-    playAudio("auto-hupe");
-});
-
-document.getElementById("scifi-btn").addEventListener("click", function() {
-    playAudio("scifi");
-});
-
-document.getElementById("explosion-btn").addEventListener("click", function() {
-    playAudio("explosion");
-});
-
-document.getElementById("squeak-btn").addEventListener("click", function() {
-    playAudio("squeak");
-});
-
-document.getElementById("baby-btn").addEventListener("click", function() {
-    playAudio("baby");
-});
-
-document.getElementById("ka-ching-btn").addEventListener("click", function() {
-    playAudio("ka-ching");
-});
-
-document.getElementById("bark-btn").addEventListener("click", function() {
-    playAudio("bark");
-});
-
-document.getElementById("meow-btn").addEventListener("click", function() {
-    playAudio("meow");
-});
-
-document.getElementById("horse-btn").addEventListener("click", function() {
-    playAudio("horse");
-});
-
-document.getElementById("zombie-btn").addEventListener("click", function() {
-    playAudio("zombie");
-});
-
-document.getElementById("old-phone-btn").addEventListener("click", function() {
-    playAudio("old-phone");
+document.querySelector(".grid-container").addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-sound]");
+    if (button) toggle(button);
 });
